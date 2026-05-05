@@ -5,6 +5,7 @@ from datetime import datetime
 import os
 import time
 import smtplib
+import tempfile
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from itsdangerous import URLSafeTimedSerializer, SignatureExpired
@@ -16,16 +17,22 @@ if not hasattr(collections, 'Mapping'):
 if not hasattr(collections, 'Sequence'):
     collections.Sequence = collections.abc.Sequence
 
-from valve.source.a2s import ServerQuerier
 import socket
 
 
 app = Flask(__name__, static_folder='static', template_folder='templates')
+IS_VERCEL = os.environ.get('VERCEL') == '1'
+TEMP_DIR = tempfile.gettempdir()
+
 # STABLE SECRET KEY to prevent session loss on restart
-app.config['SECRET_KEY'] = 'f_gaming_secret_key_2026_secure_v1'
-app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///f_gaming.db'
+app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'f_gaming_secret_key_2026_secure_v1')
+app.config['SQLALCHEMY_DATABASE_URI'] = os.environ.get(
+    'DATABASE_URL',
+    f"sqlite:///{os.path.join(TEMP_DIR, 'f_gaming.db')}" if IS_VERCEL else 'sqlite:///f_gaming.db'
+)
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
-app.config['UPLOAD_FOLDER'] = os.path.join('static', 'uploads')
+app.config['UPLOAD_FOLDER'] = os.path.join(TEMP_DIR, 'uploads') if IS_VERCEL else os.path.join('static', 'uploads')
+app.config['UPLOAD_URL_PREFIX'] = '/uploads' if IS_VERCEL else '/static/uploads'
 os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
 
 # Email Settings (Using placeholders, user should fill these)
@@ -163,6 +170,20 @@ class GameServer(db.Model):
     players = db.Column(db.Integer, default=0)
     max_players = db.Column(db.Integer, default=32)
     status = db.Column(db.String(20), default='online')
+
+
+def bootstrap_database():
+    db.create_all()
+    if not User.query.filter_by(username='admin').first():
+        db.session.add(User(username='admin', password='123', role='admin', rank='Admin', dcoins=10000))
+        db.session.commit()
+
+
+with app.app_context():
+    try:
+        bootstrap_database()
+    except Exception as exc:
+        print(f"Database bootstrap failed: {exc}")
 
 
 @login_manager.user_loader
@@ -404,7 +425,7 @@ def api_upload_avatar():
         filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
         file.save(filepath)
         
-        url = f"/static/uploads/{filename}"
+        url = f"{app.config['UPLOAD_URL_PREFIX']}/{filename}"
         current_user.avatar = url
         db.session.commit()
         return jsonify({"success": True, "avatar": url})
@@ -705,6 +726,10 @@ def ruler_page(): return render_template('ruler.html')
 @app.route('/rules')
 def rules_page(): return render_template('ruler.html')
 
+@app.route('/uploads/<path:filename>')
+def uploaded_file(filename):
+    return send_from_directory(app.config['UPLOAD_FOLDER'], filename)
+
 # Server cache system
 server_cache = {
     "data": None,
@@ -714,6 +739,8 @@ CACHE_DURATION = 120 # Cache for 2 minutes
 
 def fetch_real_server_info(ip, port, default_name):
     try:
+        from valve.source.a2s import ServerQuerier
+
         address = (ip, port)
         with ServerQuerier(address, timeout=5) as server:
             info = server.info()
@@ -773,9 +800,6 @@ def get_servers():
 
 if __name__ == '__main__':
     with app.app_context():
-        db.create_all()
-        if not User.query.filter_by(username='admin').first():
-            db.session.add(User(username='admin', password='123', role='admin', rank='Admin', dcoins=10000))
-            db.session.commit()
+        bootstrap_database()
             
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
